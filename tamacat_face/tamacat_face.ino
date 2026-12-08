@@ -9,17 +9,17 @@
 //   Speaker   : GPIO0 -> 180 ohm -> speaker +, speaker - -> G
 //
 // Controls:
-//   Dial  : focus length, 0-60 min (while no timer is running)
+//   Dial  : focus length 0, 1, 5, 10 ... 60 min (while no timer is running)
 //   A     : feed the cat
-//   B     : start focus / end the current phase
+//   B     : start focus -> start break -> back to the cat
 //   C     : sleep / wake
-//   Shake : end the current phase (same as B)
+//   Shake : add 5 minutes to the running timer (focus or break)
 //   Tilt  : the eyes follow
 //
 // Pomodoro flow:
-//   IDLE -> (B) FOCUS counts down -> at 0 it keeps going as overtime (+mm:ss)
-//   with a soft chime every 15 s, until you press B or shake.
-//   -> BREAK counts down -> at 0 it keeps going the same way until B or shake -> IDLE
+//   IDLE -(B)-> FOCUS counts down (shake = +5 min, also during break). At 0 it keeps counting
+//   as overtime (+mm:ss) with a soft chime every 15 s.
+//   -(B)-> BREAK counts down, same overtime at 0 -(B)-> IDLE
 
 #include <Wire.h>
 #include <Adafruit_GFX.h>
@@ -48,6 +48,7 @@ Adafruit_SSD1306 d(128, 64, &Wire, -1);
 enum Phase { IDLE, FOCUS, BREAK };
 Phase phase = IDLE;
 unsigned long phaseEnd = 0, lastChime = 0;
+long phaseTotal = 1;   // seconds, for the progress bar
 int focusMin = 25;
 
 bool mpuOk = false;
@@ -117,13 +118,15 @@ bool detectShake(float ax, float ay, float az, unsigned long now) {
   return fired;
 }
 
-// ---- dial: 0..60 minutes ----
+// ---- dial: 0, 1, 5, 10 ... 60 minutes ----
 int dialRaw = -1000;
 bool readDialMinutes(int &minutes) {
   int v = analogRead(DIAL);
   if (abs(v - dialRaw) < 50) return false;
   dialRaw = v;
-  minutes = constrain((v * 60L + 2047) / 4095, 0, 60);
+  // 14 positions: 0, 1, 5, 10, 15 ... 60
+  int idx = constrain((v * 13L + 2047) / 4095, 0, 13);
+  minutes = (idx == 0) ? 0 : (idx == 1) ? 1 : (idx - 1) * 5;
   return true;
 }
 
@@ -296,7 +299,7 @@ void drawSmallCat(int x, int y, bool awake, unsigned long now) {
 
 void drawTimerScreen(unsigned long now) {
   d.clearDisplay();
-  long total = (phase == BREAK ? BREAK_MIN : focusMin) * 60L;
+  long total = phaseTotal;
   long left = (long)(phaseEnd - now) / 1000;
   bool over = (long)(now - phaseEnd) >= 0;
 
@@ -313,29 +316,28 @@ void drawTimerScreen(unsigned long now) {
   }
   d.print(buf);
 
-  int w = over ? 124 : (int)(124L * (total - left) / max(total, 1L));
+  int w = over ? 124 : (int)constrain(124L * (total - left) / max(total, 1L), 0L, 124L);
   d.drawRect(2, 28, 124, 5, SSD1306_WHITE);
   d.fillRect(2, 28, w, 5, SSD1306_WHITE);
 
-  d.setTextSize(1);
-  d.setCursor(2, 40);
-  d.print(phase == BREAK ? "BREAK" : "FOCUS");
-  d.setCursor(2, 52);
-  if (over) { if ((now / 500) % 2) d.print(phase == BREAK ? "back to it!" : "break time!"); }
-  else d.print("B/shake=end");
+  d.setTextSize(2);
+  d.setCursor(2, 42);
+  if (!over || (now / 500) % 2) d.print(phase == BREAK ? "BREAK" : "FOCUS");   // label blinks in overtime
 
   // cat naps during focus, wakes for break and when time's up
-  drawSmallCat(62, 32, phase == BREAK || over, now);
+  drawSmallCat(68, 32, phase == BREAK || over, now);
   d.display();
 }
 
 // ---- phase changes ----
 void startFocus(unsigned long now) {
   phase = FOCUS; phaseEnd = now + focusMin * 60000UL; lastChime = 0;
+  phaseTotal = focusMin * 60L;
   soundHappy();
 }
 void startBreak(unsigned long now) {
   phase = BREAK; phaseEnd = now + BREAK_MIN * 60000UL; lastChime = 0;
+  phaseTotal = BREAK_MIN * 60L;
   happyUntil = now + 2000;
   soundMeow();
 }
@@ -343,7 +345,17 @@ void endAll(unsigned long now) {
   phase = IDLE; sleeping = false; happyUntil = now + 2000;
   soundHappy();
 }
-void advance(unsigned long now) {          // B or shake
+void addFive(unsigned long now) {          // shake: +5 min to focus or break
+  if ((long)(now - phaseEnd) >= 0) {             // in overtime: 5 more minutes from now
+    phaseEnd = now; phaseTotal = 0;
+  }
+  phaseEnd += 5 * 60000UL;
+  phaseTotal += 300;
+  lastChime = 0;
+  beep(1319, 60); beep(1760, 90);
+}
+
+void advance(unsigned long now) {          // B
   if (phase == FOCUS) startBreak(now);
   else if (phase == BREAK) endAll(now);
 }
@@ -389,7 +401,7 @@ void loop() {
       else startFocus(now);
     } else advance(now);
   }
-  if (shaken && phase != IDLE) advance(now);
+  if (shaken && phase != IDLE) addFive(now);
 
   // A / C only on the cat screen
   if (phase == IDLE) {

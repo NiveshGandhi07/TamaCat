@@ -1,19 +1,25 @@
-// TamaCat Face - full-screen cat with tilt-tracking eyes + pomodoro dial
+// TamaCat Face - full-screen cat, tilt-tracking eyes, pomodoro with shake-to-break
 // Board: ESP32-C3 SuperMini ("ESP32C3 Dev Module", USB CDC On Boot: Enabled)
 //
-// Wiring (same as before, plus MPU-6050 and the dial):
+// Wiring:
 //   OLED      : GND->G, VDD->3V3, SCK->GPIO4, SDA->GPIO3
-//   MPU-6050  : VCC->3V3, GND->G, SCL->GPIO4, SDA->GPIO3 (shares the OLED's rows), AD0 and INT empty
+//   MPU-6050  : VCC->3V3, GND->G, SCL->GPIO4, SDA->GPIO3 (shares the OLED's rows)
 //   Dial (pot): outer legs -> 3V3 and G, middle leg -> GPIO1
-//   Touch pads: A (feed) -> GPIO5, B (timer) -> GPIO7, C (sleep/wake) -> GPIO6
+//   Touch pads: A -> GPIO5, B -> GPIO7, C -> GPIO6
 //   Speaker   : GPIO0 -> 180 ohm -> speaker +, speaker - -> G
 //
 // Controls:
-//   Turn the dial : set focus time, 0-60 min in 1-min steps (when the timer is not running)
-//   A             : feed the cat
-//   B             : start the timer / stop it
-//   C             : sleep / wake
-//   Tilt sideways : the eyes follow
+//   Dial  : focus length, 0-60 min (while no timer is running)
+//   A     : feed the cat
+//   B     : start focus / end the current phase
+//   C     : sleep / wake
+//   Shake : end the current phase (same as B)
+//   Tilt  : the eyes follow
+//
+// Pomodoro flow:
+//   IDLE -> (B) FOCUS counts down -> at 0 it keeps going as overtime (+mm:ss)
+//   with a soft chime every 15 s, until you press B or shake.
+//   -> BREAK counts down -> at 0 it keeps going the same way until B or shake -> IDLE
 
 #include <Wire.h>
 #include <Adafruit_GFX.h>
@@ -30,18 +36,25 @@ const int TILT_SIGN_Y = 1;
 
 const int BREAK_MIN = 5;
 
+// Shake tuning: a shake = SHAKE_PEAKS jolts stronger than SHAKE_G within SHAKE_WINDOW ms.
+// Raise SHAKE_G or SHAKE_PEAKS if it triggers by accident; lower them if it's too hard.
+const float SHAKE_G = 0.8;
+const int SHAKE_PEAKS = 4;
+const unsigned long SHAKE_WINDOW = 1200;
+
 Adafruit_SSD1306 d(128, 64, &Wire, -1);
 
 // ---- state ----
-bool mpuOk = false;
-float tx = 0, ty = 0;                 // smoothed tilt, -1..1
-bool sleeping = false;
-unsigned long eatUntil = 0, happyUntil = 0;
-unsigned long nextBlink = 0, blinkEnd = 0;
-
+enum Phase { IDLE, FOCUS, BREAK };
+Phase phase = IDLE;
+unsigned long phaseEnd = 0, lastChime = 0;
 int focusMin = 25;
-bool running = false, onBreak = false;
-unsigned long endAt = 0, showTimeUntil = 0;
+
+bool mpuOk = false;
+float tx = 0, ty = 0;
+bool sleeping = false;
+unsigned long eatUntil = 0, happyUntil = 0, showTimeUntil = 0;
+unsigned long nextBlink = 0, blinkEnd = 0;
 
 bool lastPad[3] = {false, false, false};
 const int pads[3] = {PAD_A, PAD_B, PAD_C};
@@ -53,178 +66,180 @@ void soundEat()   { beep(784, 50); beep(659, 50); beep(784, 50); }
 void soundHappy() { beep(1319, 70); beep(1568, 70); beep(2093, 110); }
 void soundMeow()  { for (int f = 900; f < 1400; f += 50) beep(f, 12); for (int f = 1400; f > 700; f -= 35) beep(f, 12); }
 void soundSleep() { beep(784, 120); beep(523, 200); }
-void soundDone()  { for (int i = 0; i < 3; i++) { beep(1568, 120); delay(80); } soundMeow(); }
+void soundChime() { beep(1568, 90); delay(60); beep(1319, 140); }
 
-// ---- tilt sensor ----
+// ---- tilt / shake sensor ----
 bool mpuInit() {
   Wire.beginTransmission(MPU);
-  Wire.write(0x6B); Wire.write(0);   // wake up
+  Wire.write(0x6B); Wire.write(0);
   return Wire.endTransmission() == 0;
 }
 
-bool readAccel(float &ax, float &ay) {
+bool readAccel(float &ax, float &ay, float &az) {
   Wire.beginTransmission(MPU);
   Wire.write(0x3B);
   if (Wire.endTransmission(false) != 0) return false;
-  if (Wire.requestFrom((uint8_t)MPU, (uint8_t)4) != 4) return false;
-  int16_t xh = Wire.read(); int16_t xl = Wire.read();
-  int16_t yh = Wire.read(); int16_t yl = Wire.read();
-  ax = (int16_t)((xh << 8) | xl) / 16384.0;
-  ay = (int16_t)((yh << 8) | yl) / 16384.0;
+  if (Wire.requestFrom((uint8_t)MPU, (uint8_t)6) != 6) return false;
+  int16_t v[3];
+  for (int i = 0; i < 3; i++) {
+    int16_t hi = Wire.read();
+    int16_t lo = Wire.read();
+    v[i] = (int16_t)((hi << 8) | lo);
+  }
+  ax = v[0] / 16384.0; ay = v[1] / 16384.0; az = v[2] / 16384.0;
   return true;
 }
 
-// ---- dial: 0..60 minutes in 1-minute steps ----
+// Counts sharp jolts. Tilting keeps total force near 1 g, so it never counts.
+unsigned long peakTimes[8];
+int peakCount = 0;
+bool aboveLast = false;
+unsigned long shakeCooldown = 0;
+
+bool detectShake(float ax, float ay, float az, unsigned long now) {
+  float jolt = fabs(sqrtf(ax * ax + ay * ay + az * az) - 1.0f);
+  bool above = jolt > SHAKE_G;
+  bool fired = false;
+  if (above && !aboveLast && now > shakeCooldown) {
+    // drop peaks older than the window
+    int k = 0;
+    for (int i = 0; i < peakCount; i++)
+      if (now - peakTimes[i] <= SHAKE_WINDOW) peakTimes[k++] = peakTimes[i];
+    peakCount = k;
+    if (peakCount < 8) peakTimes[peakCount++] = now;
+    if (peakCount >= SHAKE_PEAKS) {
+      fired = true;
+      peakCount = 0;
+      shakeCooldown = now + 1500;     // ignore shaking for a moment after
+    }
+  }
+  aboveLast = above;
+  return fired;
+}
+
+// ---- dial: 0..60 minutes ----
 int dialRaw = -1000;
 bool readDialMinutes(int &minutes) {
-  int v = analogRead(DIAL);                    // 0..4095
-  if (abs(v - dialRaw) < 50) return false;     // ignore jitter
+  int v = analogRead(DIAL);
+  if (abs(v - dialRaw) < 50) return false;
   dialRaw = v;
   minutes = constrain((v * 60L + 2047) / 4095, 0, 60);
   return true;
 }
 
-// ---- small napping cat for the timer screen ----
-void drawNapCat(int x, int y, bool awake, unsigned long now) {
-  // tail
-  d.drawCircleHelper(x + 4, y + 18, 8, 0x8, SSD1306_WHITE);
-  // body (loaf)
-  d.fillRoundRect(x + 4, y + 12, 34, 20, 10, SSD1306_BLACK);
-  d.drawRoundRect(x + 4, y + 12, 34, 20, 10, SSD1306_WHITE);
-  // ears
-  d.fillTriangle(x + 25, y + 10, x + 28, y + 1, x + 33, y + 8, SSD1306_WHITE);
-  d.fillTriangle(x + 37, y + 8, x + 42, y + 1, x + 44, y + 11, SSD1306_WHITE);
-  // head
-  d.fillCircle(x + 35, y + 15, 10, SSD1306_BLACK);
-  d.drawCircle(x + 35, y + 15, 10, SSD1306_WHITE);
-  // eyes
-  if (awake) {
-    d.fillCircle(x + 31, y + 14, 2, SSD1306_WHITE);
-    d.fillCircle(x + 39, y + 14, 2, SSD1306_WHITE);
-  } else {
-    d.drawLine(x + 29, y + 15, x + 33, y + 15, SSD1306_WHITE);
-    d.drawLine(x + 37, y + 15, x + 41, y + 15, SSD1306_WHITE);
-  }
-  d.drawPixel(x + 35, y + 18, SSD1306_WHITE);   // nose
-  // paws
-  d.drawLine(x + 12, y + 31, x + 16, y + 31, SSD1306_BLACK);
-  d.drawPixel(x + 14, y + 30, SSD1306_WHITE);
-  // floating z's
-  if (!awake) {
-    d.setTextSize(1);
-    d.setTextColor(SSD1306_WHITE);
-    int t = (now / 600) % 3;
-    d.setCursor(x + 44, y + 2 - t);     d.print("z");
-    if (t > 0) { d.setCursor(x + 50, y - 4 - t); d.print("z"); }
-  }
-}
-
-void drawTimerScreen(unsigned long now) {
-  d.clearDisplay();
-  long total = (onBreak ? BREAK_MIN : focusMin) * 60L;
-  long secs = (long)(endAt - now) / 1000;
-  if (secs < 0) secs = 0;
-
-  // big timer up top
-  char buf[8];
-  snprintf(buf, sizeof(buf), "%02ld:%02ld", secs / 60, secs % 60);
-  d.setTextSize(3);
-  d.setTextColor(SSD1306_WHITE);
-  d.setCursor(19, 2);
-  d.print(buf);
-
-  // progress bar
-  int w = total > 0 ? (int)(124L * (total - secs) / total) : 0;
-  d.drawRect(2, 28, 124, 5, SSD1306_WHITE);
-  d.fillRect(2, 28, w, 5, SSD1306_WHITE);
-
-  // label + napping cat
-  d.setTextSize(1);
-  d.setCursor(2, 44);
-  d.print(onBreak ? "BREAK" : "FOCUS");
-  drawNapCat(64, 32, onBreak, now);
-
-  d.display();
-}
-
-// ---- drawing ----
-void drawEar(int x0, int y0, int x1, int y1, int x2, int y2) {
-  d.fillTriangle(x0, y0, x1, y1, x2, y2, SSD1306_WHITE);
-  int cx = (x0 + x1 + x2) / 3, cy = (y0 + y1 + y2) / 3;
-  d.fillTriangle((x0 + cx) / 2, (y0 + cy) / 2 + 2, (x1 + cx) / 2, (y1 + cy) / 2 + 2,
-                 (x2 + cx) / 2, (y2 + cy) / 2 + 2, SSD1306_BLACK);
+// ---- big cat face ----
+void drawEar(bool left) {
+  int s = left ? 1 : -1, o = left ? 0 : 128;
+  int x0 = o + s * 8, x1 = o + s * 16, x2 = o + s * 46;
+  d.fillTriangle(x0, 28, x1, 0, x2, 14, SSD1306_WHITE);
+  d.fillTriangle(o + s * 13, 24, o + s * 17, 6, o + s * 37, 16, SSD1306_BLACK);
+  // ear fur tufts
+  d.drawLine(o + s * 17, 10, o + s * 21, 17, SSD1306_WHITE);
+  d.drawLine(o + s * 20, 9, o + s * 24, 16, SSD1306_WHITE);
 }
 
 void drawEye(int cx, int cy, bool blink, bool happy) {
-  if (sleeping) {                       // closed, curved down
-    for (int i = -9; i <= 9; i++) d.drawPixel(cx + i, cy + 2 - (i * i) / 30, SSD1306_WHITE);
-    for (int i = -9; i <= 9; i++) d.drawPixel(cx + i, cy + 3 - (i * i) / 30, SSD1306_WHITE);
+  if (sleeping) {
+    for (int i = -9; i <= 9; i++) {
+      d.drawPixel(cx + i, cy + 2 - (i * i) / 30, SSD1306_WHITE);
+      d.drawPixel(cx + i, cy + 3 - (i * i) / 30, SSD1306_WHITE);
+    }
+    d.drawLine(cx + 8, cy + 1, cx + 11, cy - 1, SSD1306_WHITE);   // lashes
+    d.drawLine(cx - 8, cy + 1, cx - 11, cy - 1, SSD1306_WHITE);
     return;
   }
-  if (happy) {                          // ^ ^
-    d.drawLine(cx - 9, cy + 3, cx, cy - 5, SSD1306_WHITE);
-    d.drawLine(cx, cy - 5, cx + 9, cy + 3, SSD1306_WHITE);
-    d.drawLine(cx - 9, cy + 4, cx, cy - 4, SSD1306_WHITE);
-    d.drawLine(cx, cy - 4, cx + 9, cy + 4, SSD1306_WHITE);
+  if (happy) {
+    for (int t = 0; t < 2; t++) {
+      d.drawLine(cx - 9, cy + 3 + t, cx, cy - 5 + t, SSD1306_WHITE);
+      d.drawLine(cx, cy - 5 + t, cx + 9, cy + 3 + t, SSD1306_WHITE);
+    }
     return;
   }
   if (blink) { d.fillRect(cx - 11, cy, 22, 3, SSD1306_WHITE); return; }
 
   d.fillCircle(cx, cy, 13, SSD1306_WHITE);
   int px = cx + (int)(tx * 7), py = cy + (int)(ty * 5);
-  d.fillCircle(px, py, 6, SSD1306_BLACK);
-  d.fillCircle(px + 2, py - 2, 2, SSD1306_WHITE);   // shine
+  d.fillCircle(px, py, 7, SSD1306_BLACK);
+  d.fillCircle(px + 3, py - 3, 2, SSD1306_WHITE);     // big shine
+  d.drawPixel(px - 3, py + 3, SSD1306_WHITE);         // small shine
+  // upper lid line
+  d.drawFastHLine(cx - 9, cy - 13, 18, SSD1306_BLACK);
 }
 
-void drawCat(unsigned long now) {
+void drawFace(unsigned long now) {
   d.clearDisplay();
+  drawEar(true);
+  drawEar(false);
 
-  // ears, then head over their bases
-  drawEar(8, 26, 16, 0, 44, 14);
-  drawEar(120, 26, 112, 0, 84, 14);
+  // head
   d.fillRoundRect(2, 12, 124, 60, 26, SSD1306_BLACK);
   d.drawRoundRect(2, 12, 124, 60, 26, SSD1306_WHITE);
 
-  // forehead stripes
-  d.drawLine(58, 14, 58, 19, SSD1306_WHITE);
-  d.drawLine(64, 13, 64, 20, SSD1306_WHITE);
-  d.drawLine(70, 14, 70, 19, SSD1306_WHITE);
+  // cheek fluff (little zig-zags on the sides)
+  for (int i = 0; i < 3; i++) {
+    int y = 40 + i * 5;
+    d.drawLine(2, y, 0, y + 2, SSD1306_WHITE);
+    d.drawLine(125, y, 127, y + 2, SSD1306_WHITE);
+  }
 
-  bool blink = now < blinkEnd;
-  bool happy = now < happyUntil;
+  // forehead tabby stripes
+  d.drawLine(58, 14, 59, 20, SSD1306_WHITE);
+  d.drawLine(64, 13, 64, 21, SSD1306_WHITE);
+  d.drawLine(70, 14, 69, 20, SSD1306_WHITE);
+  // side stripes
+  d.drawLine(6, 30, 12, 31, SSD1306_WHITE);
+  d.drawLine(6, 34, 11, 35, SSD1306_WHITE);
+  d.drawLine(122, 30, 116, 31, SSD1306_WHITE);
+  d.drawLine(122, 34, 117, 35, SSD1306_WHITE);
+
+  bool blink = now < blinkEnd, happy = now < happyUntil;
   drawEye(40, 34, blink, happy);
   drawEye(88, 34, blink, happy);
 
+  // blush (dotted)
+  for (int x = 0; x < 8; x += 2) for (int y = 0; y < 3; y += 2) {
+    d.drawPixel(24 + x + (y % 4) / 2, 48 + y, SSD1306_WHITE);
+    d.drawPixel(97 + x + (y % 4) / 2, 48 + y, SSD1306_WHITE);
+  }
+
   // nose
-  d.fillTriangle(61, 46, 67, 46, 64, 49, SSD1306_WHITE);
+  d.fillTriangle(60, 45, 68, 45, 64, 49, SSD1306_WHITE);
+  d.drawPixel(62, 46, SSD1306_BLACK);
 
   // mouth
   if (now < eatUntil) {
-    int r = ((now / 150) % 2) ? 4 : 2;  // chewing
-    d.fillCircle(64, 55, r, SSD1306_WHITE);
-    d.fillCircle(64, 55, r - 1, SSD1306_BLACK);
+    int r = ((now / 150) % 2) ? 5 : 3;
+    d.fillCircle(64, 56, r, SSD1306_WHITE);
+    d.fillCircle(64, 56, r - 1, SSD1306_BLACK);
+    d.fillRect(62, 56 + r - 3, 5, 2, SSD1306_WHITE);   // tongue
   } else {
-    d.drawLine(64, 49, 64, 51, SSD1306_WHITE);
-    d.drawLine(64, 51, 60, 54, SSD1306_WHITE);
-    d.drawLine(64, 51, 68, 54, SSD1306_WHITE);
+    d.drawLine(64, 49, 64, 52, SSD1306_WHITE);
+    d.drawLine(64, 52, 61, 55, SSD1306_WHITE);
+    d.drawLine(61, 55, 58, 53, SSD1306_WHITE);
+    d.drawLine(64, 52, 67, 55, SSD1306_WHITE);
+    d.drawLine(67, 55, 70, 53, SSD1306_WHITE);
+    d.drawPixel(62, 57, SSD1306_WHITE);                  // little fangs
+    d.drawPixel(66, 57, SSD1306_WHITE);
   }
 
-  // whiskers
-  d.drawLine(22, 47, 2, 44, SSD1306_WHITE);
-  d.drawLine(22, 51, 2, 53, SSD1306_WHITE);
-  d.drawLine(106, 47, 126, 44, SSD1306_WHITE);
-  d.drawLine(106, 51, 126, 53, SSD1306_WHITE);
+  // whiskers with dots
+  d.drawLine(22, 46, 2, 42, SSD1306_WHITE);
+  d.drawLine(22, 50, 1, 50, SSD1306_WHITE);
+  d.drawLine(22, 54, 3, 58, SSD1306_WHITE);
+  d.drawLine(106, 46, 126, 42, SSD1306_WHITE);
+  d.drawLine(106, 50, 127, 50, SSD1306_WHITE);
+  d.drawLine(106, 54, 125, 58, SSD1306_WHITE);
+  d.drawPixel(52, 47, SSD1306_WHITE); d.drawPixel(54, 50, SSD1306_WHITE);
+  d.drawPixel(76, 47, SSD1306_WHITE); d.drawPixel(74, 50, SSD1306_WHITE);
 
-  // Zzz while sleeping
   if (sleeping) {
     d.setTextColor(SSD1306_WHITE);
     d.setTextSize(1);
     int bob = (now / 500) % 2;
-    d.setCursor(98, 18 - bob); d.print("z");
-    d.setCursor(104, 13 + bob); d.print("Z");
+    d.setCursor(96, 19 - bob); d.print("z");
+    d.setCursor(103, 14 + bob); d.print("Z");
   }
 
-  // while turning the dial: show the chosen minutes between the ears
   if (now < showTimeUntil) {
     char buf[8];
     snprintf(buf, sizeof(buf), "%02d:00", focusMin);
@@ -233,8 +248,104 @@ void drawCat(unsigned long now) {
     d.setCursor(49, 2);
     d.print(buf);
   }
-
   d.display();
+}
+
+// ---- small cat for the timer screen ----
+void drawSmallCat(int x, int y, bool awake, unsigned long now) {
+  // tail curled around the front
+  d.drawCircleHelper(x + 20, y + 26, 16, 0x4 | 0x8, SSD1306_WHITE);
+  d.drawCircleHelper(x + 20, y + 26, 15, 0x8, SSD1306_WHITE);
+  // body
+  d.fillRoundRect(x + 4, y + 12, 34, 19, 9, SSD1306_BLACK);
+  d.drawRoundRect(x + 4, y + 12, 34, 19, 9, SSD1306_WHITE);
+  for (int i = 0; i < 3; i++)                               // back stripes
+    d.drawLine(x + 11 + i * 6, y + 13, x + 13 + i * 6, y + 17, SSD1306_WHITE);
+  // front paws
+  d.drawRoundRect(x + 26, y + 27, 6, 4, 2, SSD1306_WHITE);
+  d.drawRoundRect(x + 33, y + 27, 6, 4, 2, SSD1306_WHITE);
+  // ears + head
+  d.fillTriangle(x + 25, y + 11, x + 27, y + 1, x + 34, y + 7, SSD1306_WHITE);
+  d.fillTriangle(x + 36, y + 7, x + 43, y + 1, x + 45, y + 11, SSD1306_WHITE);
+  d.fillCircle(x + 35, y + 15, 10, SSD1306_BLACK);
+  d.drawCircle(x + 35, y + 15, 10, SSD1306_WHITE);
+  d.drawLine(x + 35, y + 6, x + 35, y + 8, SSD1306_WHITE);  // forehead stripe
+  // face
+  if (awake) {
+    d.fillCircle(x + 31, y + 14, 2, SSD1306_WHITE);
+    d.fillCircle(x + 39, y + 14, 2, SSD1306_WHITE);
+    d.drawPixel(x + 31, y + 13, SSD1306_BLACK);
+    d.drawPixel(x + 39, y + 13, SSD1306_BLACK);
+  } else {
+    d.drawLine(x + 29, y + 15, x + 32, y + 16, SSD1306_WHITE);
+    d.drawLine(x + 38, y + 16, x + 41, y + 15, SSD1306_WHITE);
+  }
+  d.drawPixel(x + 35, y + 18, SSD1306_WHITE);
+  d.drawPixel(x + 34, y + 20, SSD1306_WHITE);
+  d.drawPixel(x + 36, y + 20, SSD1306_WHITE);
+  d.drawLine(x + 25, y + 18, x + 20, y + 17, SSD1306_WHITE); // whiskers
+  d.drawLine(x + 45, y + 18, x + 50, y + 17, SSD1306_WHITE);
+  if (!awake) {
+    d.setTextSize(1);
+    d.setTextColor(SSD1306_WHITE);
+    int t = (now / 600) % 3;
+    d.setCursor(x + 46, y + 2 - t); d.print("z");
+    if (t > 0) { d.setCursor(x + 52, y - 4 - t); d.print("z"); }
+  }
+}
+
+void drawTimerScreen(unsigned long now) {
+  d.clearDisplay();
+  long total = (phase == BREAK ? BREAK_MIN : focusMin) * 60L;
+  long left = (long)(phaseEnd - now) / 1000;
+  bool over = (long)(now - phaseEnd) >= 0;
+
+  char buf[10];
+  d.setTextSize(3);
+  d.setTextColor(SSD1306_WHITE);
+  if (!over) {
+    snprintf(buf, sizeof(buf), "%02ld:%02ld", left / 60, left % 60);
+    d.setCursor(19, 2);
+  } else {
+    long extra = (long)(now - phaseEnd) / 1000;
+    snprintf(buf, sizeof(buf), "+%02ld:%02ld", (extra / 60) % 100, extra % 60);
+    d.setCursor(10, 2);
+  }
+  d.print(buf);
+
+  int w = over ? 124 : (int)(124L * (total - left) / max(total, 1L));
+  d.drawRect(2, 28, 124, 5, SSD1306_WHITE);
+  d.fillRect(2, 28, w, 5, SSD1306_WHITE);
+
+  d.setTextSize(1);
+  d.setCursor(2, 40);
+  d.print(phase == BREAK ? "BREAK" : "FOCUS");
+  d.setCursor(2, 52);
+  if (over) { if ((now / 500) % 2) d.print(phase == BREAK ? "back to it!" : "break time!"); }
+  else d.print("B/shake=end");
+
+  // cat naps during focus, wakes for break and when time's up
+  drawSmallCat(62, 32, phase == BREAK || over, now);
+  d.display();
+}
+
+// ---- phase changes ----
+void startFocus(unsigned long now) {
+  phase = FOCUS; phaseEnd = now + focusMin * 60000UL; lastChime = 0;
+  soundHappy();
+}
+void startBreak(unsigned long now) {
+  phase = BREAK; phaseEnd = now + BREAK_MIN * 60000UL; lastChime = 0;
+  happyUntil = now + 2000;
+  soundMeow();
+}
+void endAll(unsigned long now) {
+  phase = IDLE; sleeping = false; happyUntil = now + 2000;
+  soundHappy();
+}
+void advance(unsigned long now) {          // B or shake
+  if (phase == FOCUS) startBreak(now);
+  else if (phase == BREAK) endAll(now);
 }
 
 // ---- setup / loop ----
@@ -249,7 +360,7 @@ void setup() {
   if (!d.begin(SSD1306_SWITCHCAPVCC, 0x3C)) d.begin(SSD1306_SWITCHCAPVCC, 0x3D);
 
   mpuOk = mpuInit();
-  Serial.println(mpuOk ? "MPU-6050 OK" : "MPU-6050 not found (eyes will stay centred)");
+  Serial.println(mpuOk ? "MPU-6050 OK" : "MPU-6050 not found");
 
   readDialMinutes(focusMin);
   nextBlink = millis() + 2500;
@@ -259,7 +370,6 @@ void setup() {
 void loop() {
   unsigned long now = millis();
 
-  // touch pads (HIGH when touched)
   bool hit[3];
   for (int i = 0; i < 3; i++) {
     bool v = digitalRead(pads[i]);
@@ -267,54 +377,50 @@ void loop() {
     lastPad[i] = v;
   }
 
-  if (hit[2]) {                                   // C: sleep / wake
-    sleeping = !sleeping;
-    if (sleeping) soundSleep(); else { happyUntil = now + 1500; soundHappy(); }
-  }
-  if (hit[0] && !sleeping) {                      // A: feed
-    eatUntil = now + 2500;
-    soundEat();
-  }
-  if (hit[1]) {                                   // B: start / stop timer
-    if (running) { running = false; onBreak = false; soundClick(); }
-    else if (focusMin == 0) { showTimeUntil = now + 1500; soundSleep(); }   // dial at 0: nothing to time
-    else {
-      running = true; onBreak = false;
-      endAt = now + focusMin * 60000UL;
-      soundHappy();
-    }
-  }
+  float ax = 0, ay = 0, az = 1;
+  bool haveAccel = mpuOk && readAccel(ax, ay, az);
+  bool shaken = haveAccel && detectShake(ax, ay, az, now);
+  if (shaken) Serial.println("shake!");
 
-  // dial (only while the timer is stopped)
-  if (!running) {
+  // B / shake
+  if (hit[1]) {
+    if (phase == IDLE) {
+      if (focusMin == 0) { showTimeUntil = now + 1500; soundSleep(); }
+      else startFocus(now);
+    } else advance(now);
+  }
+  if (shaken && phase != IDLE) advance(now);
+
+  // A / C only on the cat screen
+  if (phase == IDLE) {
+    if (hit[2]) {
+      sleeping = !sleeping;
+      if (sleeping) soundSleep(); else { happyUntil = now + 1500; soundHappy(); }
+    }
+    if (hit[0] && !sleeping) { eatUntil = now + 2500; soundEat(); }
+
     int m;
     if (readDialMinutes(m) && m != focusMin) { focusMin = m; showTimeUntil = now + 2000; soundClick(); }
   }
 
-  // timer finished
-  if (running && (long)(now - endAt) >= 0) {
-    sleeping = false;
-    happyUntil = now + 4000;
-    soundDone();
-    if (!onBreak) { onBreak = true; endAt = millis() + BREAK_MIN * 60000UL; }
-    else { running = false; onBreak = false; }
+  // time's up: first chime right away, then a soft one every 15 s
+  if (phase != IDLE && (long)(now - phaseEnd) >= 0) {
+    if (lastChime == 0 || now - lastChime > 15000) { soundChime(); lastChime = millis(); }
   }
 
-  // tilt -> eyes
-  float ax, ay;
-  if (mpuOk && readAccel(ax, ay)) {
+  // eyes follow tilt
+  if (haveAccel) {
     float targetX = constrain(ax * TILT_SIGN_X * 1.5f, -1.0f, 1.0f);
     float targetY = constrain(ay * TILT_SIGN_Y * 1.5f, -1.0f, 1.0f);
     tx += (targetX - tx) * 0.25f;
     ty += (targetY - ty) * 0.25f;
   }
 
-  // blinking
   if (now > nextBlink) {
     blinkEnd = now + 140;
     nextBlink = now + 2500 + random(0, 3000);
   }
 
-  if (running) drawTimerScreen(now); else drawCat(now);
+  if (phase == IDLE) drawFace(now); else drawTimerScreen(now);
   delay(15);
 }

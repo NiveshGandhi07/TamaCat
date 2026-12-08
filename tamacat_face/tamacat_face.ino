@@ -18,7 +18,7 @@
 //
 // Pomodoro flow:
 //   IDLE -(B)-> FOCUS counts down (shake = +5 min, also during break). At 0 it keeps counting
-//   as overtime (+mm:ss) with a soft chime every 15 s.
+//   as overtime (+mm:ss); the cat meows for the first 10 s, then goes quiet.
 //   -(B)-> BREAK counts down, same overtime at 0 -(B)-> IDLE
 
 #include <Wire.h>
@@ -68,6 +68,19 @@ void soundHappy() { beep(1319, 70); beep(1568, 70); beep(2093, 110); }
 void soundMeow()  { for (int f = 900; f < 1400; f += 50) beep(f, 12); for (int f = 1400; f > 700; f -= 35) beep(f, 12); }
 void soundSleep() { beep(784, 120); beep(523, 200); }
 void soundChime() { beep(1568, 90); delay(60); beep(1319, 140); }
+
+// A slidier meow: quick rise, hold, long fall. 'pitch' shifts it so they don't all sound the same.
+void meow(int base) {
+  for (int f = base; f < base * 2; f += base / 12) beep(f, 9);
+  beep(base * 2, 40);
+  for (int f = base * 2; f > base * 3 / 4; f -= base / 20) beep(f, 9);
+}
+int meowCount = 0;
+void soundAlarmMeow(int n) {
+  const int bases[] = {700, 820, 640, 760};
+  meow(bases[n % 4]);
+  if (n % 3 == 2) { delay(80); meow(900); }   // sometimes a double "mew-mew"
+}
 
 // ---- tilt / shake sensor ----
 bool mpuInit() {
@@ -331,12 +344,12 @@ void drawTimerScreen(unsigned long now) {
 
 // ---- phase changes ----
 void startFocus(unsigned long now) {
-  phase = FOCUS; phaseEnd = now + focusMin * 60000UL; lastChime = 0;
+  phase = FOCUS; phaseEnd = now + focusMin * 60000UL; lastChime = 0; meowCount = 0;
   phaseTotal = focusMin * 60L;
   soundHappy();
 }
 void startBreak(unsigned long now) {
-  phase = BREAK; phaseEnd = now + BREAK_MIN * 60000UL; lastChime = 0;
+  phase = BREAK; phaseEnd = now + BREAK_MIN * 60000UL; lastChime = 0; meowCount = 0;
   phaseTotal = BREAK_MIN * 60L;
   happyUntil = now + 2000;
   soundMeow();
@@ -351,7 +364,7 @@ void addFive(unsigned long now) {          // shake: +5 min to focus or break
   }
   phaseEnd += 5 * 60000UL;
   phaseTotal += 300;
-  lastChime = 0;
+  lastChime = 0; meowCount = 0;
   beep(1319, 60); beep(1760, 90);
 }
 
@@ -415,9 +428,12 @@ void loop() {
     if (readDialMinutes(m) && m != focusMin) { focusMin = m; showTimeUntil = now + 2000; soundClick(); }
   }
 
-  // time's up: first chime right away, then a soft one every 15 s
-  if (phase != IDLE && (long)(now - phaseEnd) >= 0) {
-    if (lastChime == 0 || now - lastChime > 15000) { soundChime(); lastChime = millis(); }
+  // time's up: meow every ~1.5 s for 10 s, then quiet (overtime keeps counting)
+  if (phase != IDLE && (long)(now - phaseEnd) >= 0 && now - phaseEnd < 10000) {
+    if (lastChime == 0 || now - lastChime > 1500) {
+      soundAlarmMeow(meowCount++);
+      lastChime = millis();
+    }
   }
 
   // eyes follow tilt
